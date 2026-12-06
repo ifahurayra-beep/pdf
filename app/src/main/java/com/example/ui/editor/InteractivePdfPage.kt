@@ -15,13 +15,17 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -31,6 +35,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -39,6 +45,7 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
@@ -47,11 +54,15 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntOffset
@@ -73,6 +84,18 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
+data class InlineTextDraft(
+    val draftKey: String,
+    val pageId: String,
+    val existingNoteId: String?,
+    val x: Float,
+    val y: Float,
+    val text: String,
+    val colorArgb: Long,
+    val fontSizeNorm: Float,
+    val hasBackground: Boolean,
+)
+
 @Composable
 fun InteractivePdfPage(
     pageSpec: PageSpec,
@@ -88,6 +111,9 @@ fun InteractivePdfPage(
     paperFilter: PaperFilter,
     zoomScale: Float,
     renderWidthPx: Int,
+    activeInlineDraft: InlineTextDraft?,
+    onInlineDraftChange: (InlineTextDraft) -> Unit,
+    onCommitInlineDraft: () -> Unit,
     loadBitmap: suspend (PageSpec, Int) -> Bitmap?,
     loadDimensions: suspend (PageSpec) -> PageDimensions,
     onAddAnnotation: (AnnotationItem) -> Unit,
@@ -258,22 +284,38 @@ fun InteractivePdfPage(
 
                 AnnotationTool.TEXT, AnnotationTool.SIGNATURE, AnnotationTool.STAMP -> {
                     Modifier
-                        .pointerInput(activeTool, annotations, boxWidthPx, boxHeightPx) {
-                            detectTapGestures { offset ->
-                                val pt = toNorm(offset, boxWidthPx, boxHeightPx)
-                                val hitText = annotations.filterIsInstance<AnnotationItem.TextNote>()
-                                    .lastOrNull { isPointNearTextNote(pt, it) }
-                                if (activeTool == AnnotationTool.TEXT && hitText != null) {
-                                    onTapEditTextNote(hitText)
-                                } else {
-                                    when (activeTool) {
-                                        AnnotationTool.TEXT -> onTapPlaceText(pt)
-                                        AnnotationTool.SIGNATURE -> onTapPlaceSignature(pt)
-                                        AnnotationTool.STAMP -> onTapPlaceStampOrImage(pt)
-                                        else -> Unit
+                        .pointerInput(activeTool, annotations, activeInlineDraft?.draftKey, boxWidthPx, boxHeightPx) {
+                            detectTapGestures(
+                                onTap = { offset ->
+                                    if (activeInlineDraft != null) {
+                                        onCommitInlineDraft()
+                                        return@detectTapGestures
                                     }
-                                }
-                            }
+                                    val pt = toNorm(offset, boxWidthPx, boxHeightPx)
+                                    val hitText = annotations.filterIsInstance<AnnotationItem.TextNote>()
+                                        .lastOrNull { isPointNearTextNote(pt, it) }
+                                    if (activeTool == AnnotationTool.TEXT && hitText != null) {
+                                        onTapEditTextNote(hitText)
+                                    } else {
+                                        when (activeTool) {
+                                            AnnotationTool.TEXT -> onTapPlaceText(pt)
+                                            AnnotationTool.SIGNATURE -> onTapPlaceSignature(pt)
+                                            AnnotationTool.STAMP -> onTapPlaceStampOrImage(pt)
+                                            else -> Unit
+                                        }
+                                    }
+                                },
+                                onDoubleTap = { offset ->
+                                    val pt = toNorm(offset, boxWidthPx, boxHeightPx)
+                                    val hitText = annotations.filterIsInstance<AnnotationItem.TextNote>()
+                                        .lastOrNull { isPointNearTextNote(pt, it) }
+                                    if (hitText != null) {
+                                        onTapEditTextNote(hitText)
+                                    } else if (activeTool == AnnotationTool.TEXT) {
+                                        onTapPlaceText(pt)
+                                    }
+                                },
+                            )
                         }
                         .pointerInput(annotations, boxWidthPx, boxHeightPx) {
                             detectDragGestures(
@@ -324,7 +366,27 @@ fun InteractivePdfPage(
                         }
                 }
 
-                AnnotationTool.VIEW -> Modifier
+                AnnotationTool.VIEW -> {
+                    Modifier.pointerInput(annotations, activeInlineDraft?.draftKey, boxWidthPx, boxHeightPx) {
+                        detectTapGestures(
+                            onTap = {
+                                if (activeInlineDraft != null) {
+                                    onCommitInlineDraft()
+                                }
+                            },
+                            onDoubleTap = { offset ->
+                                val pt = toNorm(offset, boxWidthPx, boxHeightPx)
+                                val hitText = annotations.filterIsInstance<AnnotationItem.TextNote>()
+                                    .lastOrNull { isPointNearTextNote(pt, it) }
+                                if (hitText != null) {
+                                    onTapEditTextNote(hitText)
+                                } else {
+                                    onTapPlaceText(pt)
+                                }
+                            },
+                        )
+                    }
+                }
             }
 
             Canvas(
@@ -332,8 +394,10 @@ fun InteractivePdfPage(
                     .fillMaxSize()
                     .then(gestureModifier),
             ) {
-                // Saved annotations
+                // Saved annotations (hide the one currently being edited inline)
+                val editingId = activeInlineDraft?.takeIf { it.pageId == pageSpec.pageId }?.existingNoteId
                 for (item in annotations) {
+                    if (item is AnnotationItem.TextNote && item.id == editingId) continue
                     drawAnnotationInCompose(item, textMeasurer, overlayImages)
                 }
 
@@ -383,6 +447,78 @@ fun InteractivePdfPage(
                     color = Color.White,
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                 )
+            }
+
+            val pageDraft = activeInlineDraft?.takeIf { it.pageId == pageSpec.pageId }
+            if (pageDraft != null) {
+                val focusRequester = remember(pageDraft.draftKey) { FocusRequester() }
+                val keyboardController = LocalSoftwareKeyboardController.current
+                var tfv by remember(pageDraft.draftKey) {
+                    mutableStateOf(
+                        TextFieldValue(
+                            text = pageDraft.text,
+                            selection = TextRange(pageDraft.text.length),
+                        ),
+                    )
+                }
+                LaunchedEffect(pageDraft.draftKey) {
+                    focusRequester.requestFocus()
+                    keyboardController?.show()
+                }
+                LaunchedEffect(pageDraft.text) {
+                    if (pageDraft.text != tfv.text) {
+                        tfv = TextFieldValue(pageDraft.text, TextRange(pageDraft.text.length))
+                    }
+                }
+
+                val xPx = (pageDraft.x * boxWidthPx).roundToInt().coerceIn(0, (boxWidthPx * 0.72f).roundToInt())
+                val yPx = (pageDraft.y * boxHeightPx).roundToInt().coerceIn(0, (boxHeightPx * 0.88f).roundToInt())
+                val fontSizePx = (pageDraft.fontSizeNorm * boxWidthPx).coerceAtLeast(13f)
+                val fontSizeSp = with(density) { fontSizePx.toSp() }
+                val maxWidthDp = with(density) { (boxWidthPx * (0.94f - pageDraft.x).coerceAtLeast(0.32f)).toDp() }
+                val padH = with(density) { (fontSizePx * 0.40f).toDp() }
+                val padV = with(density) { (fontSizePx * 0.25f).toDp() }
+
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (pageDraft.hasBackground) Color(0xF5FFFBE8) else Color.White.copy(alpha = 0.88f),
+                    border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary),
+                    shadowElevation = 4.dp,
+                    modifier = Modifier
+                        .offset { IntOffset(xPx, yPx) }
+                        .widthIn(min = 100.dp, max = maxWidthDp),
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = padH, vertical = padV),
+                    ) {
+                        if (tfv.text.isEmpty()) {
+                            Text(
+                                text = "Type text…",
+                                style = TextStyle(
+                                    color = Color(0xFF8C9098),
+                                    fontSize = fontSizeSp,
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                            )
+                        }
+                        BasicTextField(
+                            value = tfv,
+                            onValueChange = { updated ->
+                                tfv = updated
+                                onInlineDraftChange(pageDraft.copy(text = updated.text))
+                            },
+                            textStyle = TextStyle(
+                                color = Color(pageDraft.colorArgb.toInt()),
+                                fontSize = fontSizeSp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            modifier = Modifier
+                                .focusRequester(focusRequester)
+                                .testTag("inline_pdf_text_field"),
+                        )
+                    }
+                }
             }
         }
     }
@@ -638,8 +774,10 @@ private fun DrawScope.drawStampCompose(stamp: AnnotationItem.StampAnnotation, te
 }
 
 private fun isPointNearTextNote(pt: NormPoint, note: AnnotationItem.TextNote): Boolean {
-    return pt.x in (note.x - 0.03f)..(note.x + 0.35f) &&
-        pt.y in (note.y - 0.03f)..(note.y + 0.12f)
+    val lineCount = (note.text.count { it == '\n' } + 1).coerceAtLeast(1)
+    val estHeight = (0.06f + lineCount * (note.fontSizeNorm * 1.4f)).coerceIn(0.08f, 0.45f)
+    return pt.x in (note.x - 0.03f)..(note.x + 0.45f) &&
+        pt.y in (note.y - 0.03f)..(note.y + estHeight)
 }
 
 private fun findMovableAnnotationAt(pt: NormPoint, annotations: List<AnnotationItem>): AnnotationItem? {

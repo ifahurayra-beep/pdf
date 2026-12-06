@@ -2,6 +2,7 @@ package com.example.ui.editor
 
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -160,9 +162,81 @@ fun ReaderEditorScreen(
     var showGoToPageDialog by remember { mutableStateOf(false) }
     var showSignatureDialog by remember { mutableStateOf(false) }
 
-    // Text editing modal state
-    var pendingTextLocation by remember { mutableStateOf<Pair<String, NormPoint>?>(null) }
-    var editingTextNote by remember { mutableStateOf<Pair<String, AnnotationItem.TextNote>?>(null) }
+    // Live inline text editing state (activated by double-tap or Text tool)
+    var activeInlineDraft by remember { mutableStateOf<InlineTextDraft?>(null) }
+
+    fun commitInlineDraft() {
+        val draft = activeInlineDraft ?: return
+        activeInlineDraft = null
+        val trimmed = draft.text.trim()
+        val existingId = draft.existingNoteId
+        if (existingId != null) {
+            if (trimmed.isEmpty()) {
+                viewModel.removeAnnotation(draft.pageId, existingId)
+            } else {
+                val existingNote = doc?.annotationsByPage?.get(draft.pageId)
+                    ?.filterIsInstance<AnnotationItem.TextNote>()
+                    ?.find { it.id == existingId }
+                if (existingNote != null) {
+                    viewModel.updateAnnotation(
+                        draft.pageId,
+                        existingNote.copy(
+                            text = trimmed,
+                            colorArgb = draft.colorArgb,
+                            hasBackground = draft.hasBackground,
+                            fontSizeNorm = draft.fontSizeNorm,
+                        ),
+                    )
+                }
+            }
+        } else if (trimmed.isNotEmpty()) {
+            viewModel.addAnnotation(
+                draft.pageId,
+                AnnotationItem.TextNote(
+                    x = draft.x,
+                    y = draft.y,
+                    text = trimmed,
+                    colorArgb = draft.colorArgb,
+                    fontSizeNorm = draft.fontSizeNorm,
+                    hasBackground = draft.hasBackground,
+                ),
+            )
+        }
+    }
+
+    fun startNewInlineText(pageId: String, point: NormPoint) {
+        commitInlineDraft()
+        activeInlineDraft = InlineTextDraft(
+            draftKey = java.util.UUID.randomUUID().toString(),
+            pageId = pageId,
+            existingNoteId = null,
+            x = point.x.coerceIn(0.03f, 0.78f),
+            y = point.y.coerceIn(0.03f, 0.90f),
+            text = "",
+            colorArgb = state.selectedColorArgb,
+            fontSizeNorm = 0.026f,
+            hasBackground = false,
+        )
+    }
+
+    fun startEditInlineText(pageId: String, note: AnnotationItem.TextNote) {
+        commitInlineDraft()
+        activeInlineDraft = InlineTextDraft(
+            draftKey = note.id + "_" + java.util.UUID.randomUUID().toString(),
+            pageId = pageId,
+            existingNoteId = note.id,
+            x = note.x,
+            y = note.y,
+            text = note.text,
+            colorArgb = note.colorArgb,
+            fontSizeNorm = note.fontSizeNorm,
+            hasBackground = note.hasBackground,
+        )
+    }
+
+    BackHandler(enabled = activeInlineDraft != null) {
+        commitInlineDraft()
+    }
 
     var pendingExport by remember { mutableStateOf<Pair<File, String>?>(null) }
 
@@ -365,41 +439,61 @@ fun ReaderEditorScreen(
         },
         bottomBar = {
             if (doc != null) {
-                EditorBottomDock(
-                    state = state,
-                    currentPageId = currentPageSpec?.pageId,
-                    zoomScale = zoomScale,
-                    onZoomIn = { zoomScale = (zoomScale + 0.4f).coerceAtMost(3.2f) },
-                    onZoomOut = {
-                        zoomScale = (zoomScale - 0.4f).coerceAtLeast(1f)
-                        if (zoomScale <= 1.01f) {
-                            panX = 0f
-                            panY = 0f
-                        }
-                    },
-                    onSelectTool = { tool ->
-                        if (tool == AnnotationTool.SIGNATURE && state.pendingSignature == null) {
-                            showSignatureDialog = true
-                        }
-                        viewModel.selectTool(tool)
-                    },
-                    onSelectColor = viewModel::selectColor,
-                    onSelectStrokeWidth = viewModel::setStrokeWidth,
-                    onSelectShapeKind = viewModel::selectShapeKind,
-                    onToggleShapeFilled = viewModel::setShapeFilled,
-                    onOpenSignatureStudio = { showSignatureDialog = true },
-                    onSelectStampPreset = viewModel::setPendingStamp,
-                    onPickImageStamp = {
-                        stampImageLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                        )
-                    },
-                    onUndo = viewModel::undo,
-                    onRedo = viewModel::redo,
-                    onClearCurrentPage = {
-                        currentPageSpec?.let { viewModel.clearPageAnnotations(it.pageId) }
-                    },
-                )
+                val draft = activeInlineDraft
+                if (draft != null) {
+                    InlineTextEditorBar(
+                        draft = draft,
+                        onUpdate = { activeInlineDraft = it },
+                        onDelete = if (draft.existingNoteId != null) {
+                            {
+                                val id = draft.existingNoteId
+                                val pId = draft.pageId
+                                activeInlineDraft = null
+                                viewModel.removeAnnotation(pId, id)
+                            }
+                        } else {
+                            { activeInlineDraft = null }
+                        },
+                        onDone = { commitInlineDraft() },
+                    )
+                } else {
+                    EditorBottomDock(
+                        state = state,
+                        currentPageId = currentPageSpec?.pageId,
+                        zoomScale = zoomScale,
+                        onZoomIn = { zoomScale = (zoomScale + 0.4f).coerceAtMost(3.2f) },
+                        onZoomOut = {
+                            zoomScale = (zoomScale - 0.4f).coerceAtLeast(1f)
+                            if (zoomScale <= 1.01f) {
+                                panX = 0f
+                                panY = 0f
+                            }
+                        },
+                        onSelectTool = { tool ->
+                            commitInlineDraft()
+                            if (tool == AnnotationTool.SIGNATURE && state.pendingSignature == null) {
+                                showSignatureDialog = true
+                            }
+                            viewModel.selectTool(tool)
+                        },
+                        onSelectColor = viewModel::selectColor,
+                        onSelectStrokeWidth = viewModel::setStrokeWidth,
+                        onSelectShapeKind = viewModel::selectShapeKind,
+                        onToggleShapeFilled = viewModel::setShapeFilled,
+                        onOpenSignatureStudio = { showSignatureDialog = true },
+                        onSelectStampPreset = viewModel::setPendingStamp,
+                        onPickImageStamp = {
+                            stampImageLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                            )
+                        },
+                        onUndo = viewModel::undo,
+                        onRedo = viewModel::redo,
+                        onClearCurrentPage = {
+                            currentPageSpec?.let { viewModel.clearPageAnnotations(it.pageId) }
+                        },
+                    )
+                }
             }
         },
     ) { innerPadding ->
@@ -459,8 +553,11 @@ fun ReaderEditorScreen(
                             state = state,
                             zoomScale = zoomScale,
                             viewModel = viewModel,
-                            onTapPlaceText = { pt -> pendingTextLocation = pageSpec.pageId to pt },
-                            onTapEditTextNote = { note -> editingTextNote = pageSpec.pageId to note },
+                            activeInlineDraft = activeInlineDraft,
+                            onInlineDraftChange = { activeInlineDraft = it },
+                            onCommitInlineDraft = { commitInlineDraft() },
+                            onTapPlaceText = { pt -> startNewInlineText(pageSpec.pageId, pt) },
+                            onTapEditTextNote = { note -> startEditInlineText(pageSpec.pageId, note) },
                             onTapPlaceSignature = { pt ->
                                 val sig = state.pendingSignature
                                 if (sig == null) {
@@ -525,8 +622,11 @@ fun ReaderEditorScreen(
                             state = state,
                             zoomScale = zoomScale,
                             viewModel = viewModel,
-                            onTapPlaceText = { pt -> pendingTextLocation = pageSpec.pageId to pt },
-                            onTapEditTextNote = { note -> editingTextNote = pageSpec.pageId to note },
+                            activeInlineDraft = activeInlineDraft,
+                            onInlineDraftChange = { activeInlineDraft = it },
+                            onCommitInlineDraft = { commitInlineDraft() },
+                            onTapPlaceText = { pt -> startNewInlineText(pageSpec.pageId, pt) },
+                            onTapEditTextNote = { note -> startEditInlineText(pageSpec.pageId, note) },
                             onTapPlaceSignature = { pt ->
                                 val sig = state.pendingSignature
                                 if (sig == null) {
@@ -614,61 +714,6 @@ fun ReaderEditorScreen(
                 }
             }
         }
-    }
-
-    // Add New Text Note Dialog
-    pendingTextLocation?.let { (pageId, point) ->
-        TextNoteDialog(
-            initialText = "",
-            initialColorArgb = state.selectedColorArgb,
-            initialHasBg = true,
-            initialFontSizeNorm = 0.026f,
-            isEditing = false,
-            onDismiss = { pendingTextLocation = null },
-            onSave = { text, colorArgb, hasBg, fontSizeNorm ->
-                pendingTextLocation = null
-                viewModel.addAnnotation(
-                    pageId,
-                    AnnotationItem.TextNote(
-                        x = point.x.coerceIn(0.03f, 0.78f),
-                        y = point.y.coerceIn(0.03f, 0.92f),
-                        text = text,
-                        colorArgb = colorArgb,
-                        fontSizeNorm = fontSizeNorm,
-                        hasBackground = hasBg,
-                    ),
-                )
-            },
-            onDelete = null,
-        )
-    }
-
-    // Edit Existing Text Note Dialog
-    editingTextNote?.let { (pageId, note) ->
-        TextNoteDialog(
-            initialText = note.text,
-            initialColorArgb = note.colorArgb,
-            initialHasBg = note.hasBackground,
-            initialFontSizeNorm = note.fontSizeNorm,
-            isEditing = true,
-            onDismiss = { editingTextNote = null },
-            onSave = { text, colorArgb, hasBg, fontSizeNorm ->
-                editingTextNote = null
-                viewModel.updateAnnotation(
-                    pageId,
-                    note.copy(
-                        text = text,
-                        colorArgb = colorArgb,
-                        hasBackground = hasBg,
-                        fontSizeNorm = fontSizeNorm,
-                    ),
-                )
-            },
-            onDelete = {
-                editingTextNote = null
-                viewModel.removeAnnotation(pageId, note.id)
-            },
-        )
     }
 
     if (showSignatureDialog) {
@@ -875,6 +920,9 @@ private fun PdfPageItemContainer(
     state: com.example.ui.viewmodel.ReaderEditorUiState,
     zoomScale: Float,
     viewModel: ReaderEditorViewModel,
+    activeInlineDraft: InlineTextDraft?,
+    onInlineDraftChange: (InlineTextDraft) -> Unit,
+    onCommitInlineDraft: () -> Unit,
     onTapPlaceText: (NormPoint) -> Unit,
     onTapEditTextNote: (AnnotationItem.TextNote) -> Unit,
     onTapPlaceSignature: (NormPoint) -> Unit,
@@ -895,6 +943,9 @@ private fun PdfPageItemContainer(
         paperFilter = state.preferences.paperFilter,
         zoomScale = zoomScale,
         renderWidthPx = 1080,
+        activeInlineDraft = activeInlineDraft,
+        onInlineDraftChange = onInlineDraftChange,
+        onCommitInlineDraft = onCommitInlineDraft,
         loadBitmap = viewModel::renderPageBitmap,
         loadDimensions = viewModel::getPageDimensions,
         onAddAnnotation = { item -> viewModel.addAnnotation(pageSpec.pageId, item) },
@@ -905,6 +956,87 @@ private fun PdfPageItemContainer(
         onTapPlaceStampOrImage = onTapPlaceStampOrImage,
         onEraseAnnotation = { annId -> viewModel.removeAnnotation(pageSpec.pageId, annId) },
     )
+}
+
+@Composable
+private fun InlineTextEditorBar(
+    draft: InlineTextDraft,
+    onUpdate: (InlineTextDraft) -> Unit,
+    onDelete: () -> Unit,
+    onDone: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 8.dp,
+        shadowElevation = 10.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    InkSwatches.forEach { color ->
+                        val argb = color.toArgb().toLong() and 0xFFFFFFFFL
+                        val sel = (draft.colorArgb and 0xFFFFFFFFL) == argb
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(color)
+                                .border(
+                                    width = if (sel) 2.5.dp else 1.dp,
+                                    color = if (sel) MaterialTheme.colorScheme.primary else Color.LightGray,
+                                    shape = CircleShape,
+                                )
+                                .clickable { onUpdate(draft.copy(colorArgb = argb)) },
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = onDelete) {
+                        Text("Delete", color = MaterialTheme.colorScheme.error)
+                    }
+                    Button(
+                        onClick = onDone,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Text("Done")
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf(0.020f to "Small", 0.026f to "Med", 0.036f to "Large").forEach { (sz, lbl) ->
+                    FilterChip(
+                        selected = kotlin.math.abs(draft.fontSizeNorm - sz) < 0.002f,
+                        onClick = { onUpdate(draft.copy(fontSizeNorm = sz)) },
+                        label = { Text(lbl) },
+                    )
+                }
+                FilterChip(
+                    selected = draft.hasBackground,
+                    onClick = { onUpdate(draft.copy(hasBackground = !draft.hasBackground)) },
+                    label = { Text("Card") },
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -1044,7 +1176,7 @@ private fun EditorBottomDock(
                             }
                             AnnotationTool.TEXT -> {
                                 Text(
-                                    text = "Tap page to add text • Drag to move",
+                                    text = "Tap or double-tap to type with cursor • Drag to move",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -1222,99 +1354,6 @@ private fun ToolDockItem(
         Spacer(Modifier.height(2.dp))
         Text(label, style = MaterialTheme.typography.labelSmall, color = fg)
     }
-}
-
-@Composable
-private fun TextNoteDialog(
-    initialText: String,
-    initialColorArgb: Long,
-    initialHasBg: Boolean,
-    initialFontSizeNorm: Float,
-    isEditing: Boolean,
-    onDismiss: () -> Unit,
-    onSave: (String, Long, Boolean, Float) -> Unit,
-    onDelete: (() -> Unit)?,
-) {
-    var text by remember { mutableStateOf(initialText) }
-    var colorArgb by remember { mutableLongStateOf(initialColorArgb) }
-    var hasBackground by remember { mutableStateOf(initialHasBg) }
-    var fontSizeNorm by remember { mutableFloatStateOf(initialFontSizeNorm) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(if (isEditing) "Edit Text Note" else "Add Text to PDF") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    label = { Text("Text") },
-                    minLines = 2,
-                    maxLines = 5,
-                    modifier = Modifier.fillMaxWidth().testTag("text_note_input"),
-                )
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    InkSwatches.forEach { color ->
-                        val argb = color.toArgb().toLong() and 0xFFFFFFFFL
-                        val sel = (colorArgb and 0xFFFFFFFFL) == argb
-                        Box(
-                            modifier = Modifier
-                                .size(24.dp)
-                                .clip(CircleShape)
-                                .background(color)
-                                .border(
-                                    width = if (sel) 2.5.dp else 1.dp,
-                                    color = if (sel) MaterialTheme.colorScheme.primary else Color.LightGray,
-                                    shape = CircleShape,
-                                )
-                                .clickable { colorArgb = argb },
-                        )
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(0.020f to "Small", 0.026f to "Medium", 0.036f to "Large").forEach { (sz, lbl) ->
-                        FilterChip(
-                            selected = kotlin.math.abs(fontSizeNorm - sz) < 0.002f,
-                            onClick = { fontSizeNorm = sz },
-                            label = { Text(lbl) },
-                        )
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("Sticky Note Card", style = MaterialTheme.typography.bodyMedium)
-                    Switch(checked = hasBackground, onCheckedChange = { hasBackground = it })
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onSave(text.trim(), colorArgb, hasBackground, fontSizeNorm) },
-                enabled = text.isNotBlank(),
-            ) {
-                Text(if (isEditing) "Update" else "Place")
-            }
-        },
-        dismissButton = {
-            Row {
-                if (onDelete != null) {
-                    TextButton(
-                        onClick = onDelete,
-                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                    ) {
-                        Text("Delete")
-                    }
-                }
-                TextButton(onClick = onDismiss) { Text("Cancel") }
-            }
-        },
-    )
 }
 
 @Composable

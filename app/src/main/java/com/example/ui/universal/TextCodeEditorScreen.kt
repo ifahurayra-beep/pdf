@@ -7,16 +7,20 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -67,9 +71,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -470,6 +478,8 @@ fun TextCodeEditorScreen(
             } else {
                 val verticalScroll = rememberScrollState()
                 val horizontalScroll = rememberScrollState()
+                val focusRequester = remember { FocusRequester() }
+                val keyboardController = LocalSoftwareKeyboardController.current
                 val syntaxVisual = remember(ext, MaterialTheme.colorScheme.onBackground) {
                     CodeSyntaxTransformation(ext)
                 }
@@ -478,53 +488,74 @@ fun TextCodeEditorScreen(
                     maxOf(1, textValue.text.count { it == '\n' } + 1)
                 }
 
-                Row(
+                BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxSize()
-                        .verticalScroll(verticalScroll)
-                        .padding(vertical = 10.dp),
-                ) {
-                    // Gutter with line numbers
-                    Column(
-                        modifier = Modifier
-                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.38f))
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        horizontalAlignment = Alignment.End,
-                    ) {
-                        for (lineNum in 1..lineCount) {
-                            Text(
-                                text = lineNum.toString(),
-                                style = TextStyle(
-                                    fontFamily = JetBrainsMonoFamily,
-                                    fontSize = (fontSizeSp - 2f).sp,
-                                    lineHeight = (fontSizeSp * 1.45f).sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
-                                ),
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onTap = {
+                                    focusRequester.requestFocus()
+                                    keyboardController?.show()
+                                },
+                                onDoubleTap = {
+                                    focusRequester.requestFocus()
+                                    keyboardController?.show()
+                                },
                             )
-                        }
-                    }
-
-                    val editorMod = Modifier
-                        .weight(1f)
-                        .padding(horizontal = 12.dp, vertical = 4.dp)
-                        .let { if (!wrapLines) it.horizontalScroll(horizontalScroll) else it }
-
-                    BasicTextField(
-                        value = textValue,
-                        onValueChange = { updated ->
-                            textValue = updated
-                            viewModel.updateStructuredContent(updated.text)
                         },
-                        textStyle = TextStyle(
-                            fontFamily = if (isCodeFile) JetBrainsMonoFamily else FontFamily.SansSerif,
-                            fontSize = fontSizeSp.sp,
-                            lineHeight = (fontSizeSp * 1.45f).sp,
-                            color = MaterialTheme.colorScheme.onBackground,
-                        ),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        visualTransformation = if (isCodeFile) syntaxVisual else VisualTransformation.None,
-                        modifier = editorMod.testTag("code_text_editor_field"),
-                    )
+                ) {
+                    val viewportHeight = maxHeight
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = viewportHeight)
+                            .verticalScroll(verticalScroll)
+                            .padding(vertical = 10.dp),
+                    ) {
+                        // Gutter with line numbers
+                        Column(
+                            modifier = Modifier
+                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.38f))
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            horizontalAlignment = Alignment.End,
+                        ) {
+                            for (lineNum in 1..lineCount) {
+                                Text(
+                                    text = lineNum.toString(),
+                                    style = TextStyle(
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontSize = (fontSizeSp - 2f).sp,
+                                        lineHeight = (fontSizeSp * 1.45f).sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                    ),
+                                )
+                            }
+                        }
+
+                        val editorMod = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = (viewportHeight - 24.dp).coerceAtLeast(240.dp))
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .let { if (!wrapLines) it.horizontalScroll(horizontalScroll) else it }
+                            .focusRequester(focusRequester)
+
+                        BasicTextField(
+                            value = textValue,
+                            onValueChange = { updated ->
+                                textValue = updated
+                                viewModel.updateStructuredContent(updated.text)
+                            },
+                            textStyle = TextStyle(
+                                fontFamily = if (isCodeFile) JetBrainsMonoFamily else FontFamily.SansSerif,
+                                fontSize = fontSizeSp.sp,
+                                lineHeight = (fontSizeSp * 1.45f).sp,
+                                color = MaterialTheme.colorScheme.onBackground,
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            visualTransformation = if (isCodeFile) syntaxVisual else VisualTransformation.None,
+                            modifier = editorMod.testTag("code_text_editor_field"),
+                        )
+                    }
                 }
             }
         }
